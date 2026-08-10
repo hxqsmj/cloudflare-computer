@@ -179,28 +179,109 @@ function memoryStore(options: {
 }
 
 describe("WorkspaceFileStore", () => {
-  it("slices byte ranges while reading chunks from Workspace.fs", async () => {
-    const workspace = makeWorkspace();
-    await workspace.fs.mkdir("/workspace", { recursive: true });
-    await workspace.fs.writeFile("/workspace/range.txt", bytes("abcdefghij"));
+  it("opens one ranged stream instead of issuing repeated range calls", async () => {
+    const calls: Array<{ byteOffset?: number; byteLength?: number }> = [];
+    const content = bytes("abcdefghij");
+    const workspace = {
+      fs: {
+        async stat() {
+          throw new Error("stat must not be called by readChunks");
+        },
+        async readRange() {
+          throw new Error("readRange must not be called by readChunks");
+        },
+        async readFile(
+          _path: string,
+          options: { byteOffset?: number; byteLength?: number } = {},
+        ): Promise<ReadableStream<Uint8Array>> {
+          calls.push(options);
+          const start = options.byteOffset ?? 0;
+          const end = options.byteLength === undefined ? undefined : start + options.byteLength;
+          return new ReadableStream({
+            start(controller) {
+              controller.enqueue(content.slice(start, end));
+              controller.close();
+            },
+          });
+        },
+        async writeFile() {},
+        async mkdir() {},
+        async rm() {},
+      },
+    };
     const store = new WorkspaceFileStore(workspace);
 
     await expect(
       drainChunks(store.readChunks("/workspace/range.txt", 2, 5)).then(decode),
     ).resolves.toBe("cdefg");
+    expect(calls).toEqual([{ byteOffset: 2, byteLength: 5 }]);
   });
 
-  it("cancels read streams when a byte range stops before EOF", async () => {
+  it("still validates the path for a zero-length read", async () => {
+    const store = new WorkspaceFileStore(makeWorkspace());
+
+    await expect(drainChunks(store.readChunks("/missing", 0, 0))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("rejects directories instead of treating them as empty files", async () => {
+    const workspace = makeWorkspace();
+    await workspace.fs.mkdir("/directory");
+    const store = new WorkspaceFileStore(workspace);
+
+    await expect(drainChunks(store.readChunks("/directory"))).rejects.toMatchObject({
+      code: "EISDIR",
+    });
+  });
+
+  it("keeps a real multi-chunk workspace read on one snapshot", async () => {
+    const workspace = makeWorkspace();
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    const original = new Uint8Array(600_000);
+    original.fill(0x41, 0, 500_000);
+    original.fill(0x42, 500_000);
+    await workspace.fs.writeFile("/workspace/large.bin", original);
+    const store = new WorkspaceFileStore(workspace);
+
+    const chunks = store.readChunks("/workspace/large.bin")[Symbol.asyncIterator]();
+    const first = await chunks.next();
+    expect(first.done).toBe(false);
+    await workspace.fs.writeFile(
+      "/workspace/large.bin",
+      new Uint8Array(original.length).fill(0x43),
+    );
+
+    const parts = [first.value];
+    while (true) {
+      const next = await chunks.next();
+      if (next.done) break;
+      parts.push(next.value);
+    }
+    const result = await drainChunks(
+      (async function* () {
+        yield* parts;
+      })(),
+    );
+    expect(result.byteLength).toBe(original.byteLength);
+    expect(result.every((value, index) => value === original[index])).toBe(true);
+  });
+
+  it("cancels a ranged stream when its consumer stops early", async () => {
     let cancelled = false;
     const workspace = {
       fs: {
         async stat() {
-          return { size: 10, mtime: 1, mode: 0o100644, isFile: true, isDirectory: false };
+          throw new Error("stat must not be called by readChunks");
         },
-        async readFile() {
-          return new ReadableStream<Uint8Array>({
+        async readRange() {
+          throw new Error("readRange must not be called by readChunks");
+        },
+        async readFile(): Promise<ReadableStream<Uint8Array>> {
+          return new ReadableStream({
             start(controller) {
-              controller.enqueue(bytes("abcdefghij"));
+              controller.enqueue(bytes("first"));
+              controller.enqueue(bytes("second"));
             },
             cancel() {
               cancelled = true;
@@ -210,16 +291,11 @@ describe("WorkspaceFileStore", () => {
         async writeFile() {},
         async mkdir() {},
         async rm() {},
-        async readdir() {
-          return [];
-        },
       },
     };
     const store = new WorkspaceFileStore(workspace);
 
-    await expect(
-      drainChunks(store.readChunks("/workspace/range.txt", 2, 5)).then(decode),
-    ).resolves.toBe("cdefg");
+    for await (const _chunk of store.readChunks("/workspace/range.txt")) break;
     expect(cancelled).toBe(true);
   });
 });
@@ -255,7 +331,17 @@ describe("createAITools filesystem tools", () => {
     );
     await expect(executeTool(tools.ls, { path: "/workspace/notes" })).resolves.toEqual({
       path: "/workspace/notes",
-      entries: [{ name: "todo.txt", isFile: true, isDirectory: false }],
+      count: 1,
+      entries: [
+        {
+          name: "todo.txt",
+          size: 8,
+          mtime: 1_700_000_000_000,
+          isFile: true,
+          isDirectory: false,
+          isSymbolicLink: false,
+        },
+      ],
     });
     await expect(
       executeTool(tools.read, { path: "/workspace/notes/todo.txt", limit: 1 }),
@@ -277,6 +363,32 @@ describe("createAITools filesystem tools", () => {
     await expect(workspace.fs.readFile("/workspace/notes/todo.txt", "utf8")).resolves.toBe(
       "one\nthree\n",
     );
+  });
+
+  it("paginates ls results and reports a continuation offset", async () => {
+    const workspace = makeWorkspace();
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    for (const name of ["a", "b", "c"]) {
+      await workspace.fs.writeFile(`/workspace/${name}`, name);
+    }
+    const tools = createAITools({ workspace });
+
+    await expect(
+      executeTool(tools.ls, { path: "/workspace", limit: 2, offset: 0 }),
+    ).resolves.toMatchObject({
+      count: 2,
+      entries: [
+        { name: "a", size: 1 },
+        { name: "b", size: 1 },
+      ],
+      nextOffset: 2,
+    });
+    await expect(
+      executeTool(tools.ls, { path: "/workspace", limit: 2, offset: 2 }),
+    ).resolves.toMatchObject({
+      count: 1,
+      entries: [{ name: "c", size: 1 }],
+    });
   });
 
   it("preserves file mode when write overwrites an existing file", async () => {
