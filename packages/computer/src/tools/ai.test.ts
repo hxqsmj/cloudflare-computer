@@ -29,6 +29,16 @@ async function executeTool(tool: unknown, input: unknown): Promise<unknown> {
   return output;
 }
 
+async function modelOutput(tool: unknown, input: unknown, output: unknown): Promise<unknown> {
+  const toModelOutput = (
+    tool as {
+      toModelOutput?: (options: { input: unknown; output: unknown }) => unknown;
+    }
+  ).toModelOutput;
+  if (!toModelOutput) throw new Error("tool has no toModelOutput function");
+  return toModelOutput({ input, output });
+}
+
 async function collectTool(tool: unknown, input: unknown): Promise<unknown[]> {
   const execute = (tool as { execute?: (input: unknown, options: typeof toolOptions) => unknown })
     .execute;
@@ -864,8 +874,459 @@ describe("createAITools filesystem tools", () => {
 
     await expect(executeTool(tool, { path: "/workspace/file.txt" })).resolves.toEqual({
       error:
-        "Line 1 exceeds the 3-byte read cap. Increase the cap or read a narrower range with offset/limit.",
+        "Line 1 exceeds the 3-byte read cap. The host must increase maxBytes, reduce lineTruncation, or provide a byte-oriented tool.",
     });
+  });
+
+  it("optionally includes line numbers", async () => {
+    const store = memoryStore({ content: "one\ntwo\n" });
+    const plain = createReadTool({ store });
+    const numbered = createReadTool({ store, includeLineNumbers: true });
+
+    await expect(executeTool(plain, { path: "/workspace/file.txt" })).resolves.toMatchObject({
+      content: "one\ntwo",
+    });
+    await expect(executeTool(numbered, { path: "/workspace/file.txt" })).resolves.toMatchObject({
+      content: "1\tone\n2\ttwo",
+    });
+  });
+
+  it("truncates long lines by characters or UTF-8 bytes", async () => {
+    const store = memoryStore({ content: "a😀bc\n" });
+    const byChars = createReadTool({ store, lineTruncation: { chars: 2 } });
+    const byBytes = createReadTool({ store, lineTruncation: { bytes: 5 } });
+
+    await expect(executeTool(byChars, { path: "/workspace/file.txt" })).resolves.toMatchObject({
+      content: "a😀... (truncated)",
+    });
+    await expect(executeTool(byBytes, { path: "/workspace/file.txt" })).resolves.toMatchObject({
+      content: "a😀... (truncated)",
+    });
+  });
+
+  it("continues from the first unread byte on the next page", async () => {
+    const content = bytes("first\nsecond\nthird\n");
+    const offsets: number[] = [];
+    const store: FileStore = {
+      async stat() {
+        return { size: content.length, mtime: 1 };
+      },
+      async *readChunks(_path, byteOffset = 0, byteLength) {
+        offsets.push(byteOffset);
+        yield content.slice(
+          byteOffset,
+          byteLength === undefined ? undefined : byteOffset + byteLength,
+        );
+      },
+      async readAll() {
+        return content;
+      },
+      async write() {},
+    };
+    const tool = createReadTool({ store });
+    const first = (await executeTool(tool, {
+      path: "/workspace/file.txt",
+      limit: 1,
+    })) as { nextOffset: number; nextByteOffset: number };
+    await executeTool(tool, {
+      path: "/workspace/file.txt",
+      offset: first.nextOffset,
+      byteOffset: first.nextByteOffset,
+      limit: 1,
+    });
+
+    expect(first).toMatchObject({ nextOffset: 2, nextByteOffset: 6 });
+    expect(offsets).toEqual([0, 6]);
+  });
+
+  it("rejects a positive byte continuation without its line continuation", async () => {
+    const tool = createReadTool({ store: memoryStore({ content: "first\nsecond\n" }) });
+
+    await expect(
+      executeTool(tool, { path: "/workspace/file.txt", byteOffset: 6 }),
+    ).resolves.toEqual({
+      error: "offset is required when byteOffset is greater than zero",
+    });
+  });
+
+  it("reports a stale byte continuation without inventing a line count", async () => {
+    const content = bytes("first\n");
+    const store = memoryStore({ size: content.byteLength });
+    store.readChunks = async function* (_path, offset = 0, length) {
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+
+    await expect(
+      executeTool(tool, {
+        path: "/workspace/file.txt",
+        offset: 7,
+        byteOffset: 100,
+      }),
+    ).resolves.toEqual({
+      error: "Byte continuation 100 is beyond end of file",
+    });
+  });
+
+  it("treats a zero byte offset as the start of the file", async () => {
+    const tool = createReadTool({ store: memoryStore({ content: "first\nsecond\nthird\n" }) });
+
+    await expect(
+      executeTool(tool, {
+        path: "/workspace/file.txt",
+        offset: 2,
+        byteOffset: 0,
+        limit: 1,
+      }),
+    ).resolves.toMatchObject({
+      content: "second",
+      startLine: 2,
+      endLine: 2,
+      nextOffset: 3,
+      nextByteOffset: 13,
+    });
+  });
+
+  it("keeps text continuations in truncated model output", async () => {
+    const tool = createReadTool({ store: memoryStore({ content: "first\nsecond\n" }) });
+    const truncated = await executeTool(tool, { path: "/workspace/file.txt", limit: 1 });
+    const complete = await executeTool(tool, { path: "/workspace/file.txt" });
+
+    await expect(
+      modelOutput(tool, { path: "/workspace/file.txt", limit: 1 }, truncated),
+    ).resolves.toEqual({ type: "json", value: truncated });
+    await expect(modelOutput(tool, { path: "/workspace/file.txt" }, complete)).resolves.toEqual({
+      type: "text",
+      value: "first\nsecond",
+    });
+  });
+
+  it("keeps empty and positioned complete reads as structured model output", async () => {
+    const emptyTool = createReadTool({ store: memoryStore({ content: "" }) });
+    const empty = await executeTool(emptyTool, { path: "/workspace/empty" });
+    await expect(modelOutput(emptyTool, { path: "/workspace/empty" }, empty)).resolves.toEqual({
+      type: "json",
+      value: empty,
+    });
+
+    const positionedTool = createReadTool({ store: memoryStore({ content: "one\ntwo\n" }) });
+    const positioned = await executeTool(positionedTool, {
+      path: "/workspace/file.txt",
+      offset: 2,
+    });
+    await expect(
+      modelOutput(positionedTool, { path: "/workspace/file.txt", offset: 2 }, positioned),
+    ).resolves.toEqual({ type: "json", value: positioned });
+  });
+
+  it("stops pulling chunks as soon as the line cap is complete", async () => {
+    const chunks = [bytes("first\nsecond"), bytes(" line continues"), bytes(" to the end")];
+    const size = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+    let chunksRead = 0;
+    const store: FileStore = {
+      async stat() {
+        return { size, mtime: 1 };
+      },
+      async *readChunks() {
+        for (const chunk of chunks) {
+          chunksRead += 1;
+          yield chunk;
+        }
+      },
+      async readAll() {
+        return null;
+      },
+      async write() {},
+    };
+    const tool = createReadTool({ store });
+
+    await expect(
+      executeTool(tool, { path: "/workspace/file.txt", limit: 1 }),
+    ).resolves.toMatchObject({
+      content: "first",
+      truncated: true,
+      nextOffset: 2,
+      nextByteOffset: 6,
+    });
+    expect(chunksRead).toBe(1);
+  });
+
+  it("captures image bytes once and emits modern file model output", async () => {
+    const content = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    let reads = 0;
+    const store = memoryStore({ size: content.length });
+    store.readAll = async () => content;
+    store.readChunks = async function* (_path, offset = 0, length) {
+      reads += 1;
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+    const output = await executeTool(tool, { path: "/workspace/image.png" });
+
+    expect(output).toMatchObject({
+      kind: "image",
+      mediaType: "image/png",
+      sizeBytes: content.length,
+      data: "iVBORw==",
+    });
+    const expected = {
+      type: "content",
+      value: [
+        { type: "text", text: "Read /workspace/image.png (image/png, 4 bytes)." },
+        {
+          type: "file",
+          data: { type: "data", data: "iVBORw==" },
+          mediaType: "image/png",
+          filename: "image.png",
+        },
+      ],
+    };
+    await expect(modelOutput(tool, { path: "/workspace/image.png" }, output)).resolves.toEqual(
+      expected,
+    );
+    await expect(modelOutput(tool, { path: "/workspace/image.png" }, output)).resolves.toEqual(
+      expected,
+    );
+    expect(reads).toBe(1);
+  });
+
+  it("rejects empty image and PDF attachments", async () => {
+    for (const { path, size } of [
+      { path: "/workspace/empty.png", size: 0 },
+      { path: "/workspace/empty.pdf", size: 0 },
+      { path: "/workspace/incomplete.png", size: 10 },
+    ]) {
+      const store = memoryStore({ size });
+      store.readChunks = async function* () {};
+      const tool = createReadTool({ store });
+
+      await expect(executeTool(tool, { path })).resolves.toEqual({
+        error: `Cannot attach empty file: ${path}`,
+      });
+    }
+
+    const tool = createReadTool({ store: memoryStore({ size: 0 }) });
+    await expect(
+      modelOutput(
+        tool,
+        { path: "/workspace/empty.png" },
+        {
+          kind: "image",
+          path: "/workspace/empty.png",
+          name: "empty.png",
+          mediaType: "image/png",
+          sizeBytes: 0,
+          data: "",
+        },
+      ),
+    ).resolves.toEqual({
+      type: "error-text",
+      value: "Cannot attach empty file: /workspace/empty.png",
+    });
+  });
+
+  it("sniffs only a bounded prefix for files without a known extension", async () => {
+    const content = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, ...bytes("body")]);
+    const ranges: Array<{ offset: number; length: number | undefined }> = [];
+    const store = memoryStore({ size: content.length });
+    store.readChunks = async function* (_path, offset = 0, length) {
+      ranges.push({ offset, length });
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+
+    await expect(executeTool(tool, { path: "/workspace/upload" })).resolves.toMatchObject({
+      kind: "file",
+      mediaType: "application/pdf",
+    });
+    expect(ranges).toEqual([
+      { offset: 0, length: 512 },
+      { offset: 0, length: 3.5 * 1024 * 1024 + 1 },
+    ]);
+  });
+
+  it("returns SVG source as text instead of inline image data", async () => {
+    for (const content of [
+      '<svg viewBox="0 0 1 1"></svg>',
+      '<?xml version="1.0"?>\n<svg></svg>',
+      '<?xml-stylesheet type="text/css" href="style.css"?>\n<svg></svg>',
+      '<!DOCTYPE svg SYSTEM "about:legacy-compat">\n<svg></svg>',
+      '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<svg></svg>',
+      '<!DOCTYPE svg [<!ENTITY greater ">">]>\n<svg></svg>',
+      "<!-- generated -->\n<svg></svg>",
+    ]) {
+      for (const path of ["/workspace/upload", "/workspace/image.svg"]) {
+        const tool = createReadTool({ store: memoryStore({ content }) });
+        await expect(executeTool(tool, { path })).resolves.toMatchObject({
+          content,
+          truncated: false,
+        });
+      }
+    }
+  });
+
+  it("tolerates a few invalid UTF-8 bytes in short extensionless text", async () => {
+    const content = new Uint8Array([...bytes("name=caf"), 0xe9, 0x0a]);
+    const store = memoryStore({ size: content.byteLength });
+    store.readChunks = async function* (_path, offset = 0, length) {
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+
+    await expect(executeTool(tool, { path: "/workspace/config" })).resolves.toMatchObject({
+      content: "name=caf�",
+      truncated: false,
+    });
+  });
+
+  it("keeps short invalid byte sequences classified as binary", async () => {
+    const content = new Uint8Array([0xff, 0xfe]);
+    const store = memoryStore({ size: content.byteLength });
+    store.readChunks = async function* (_path, offset = 0, length) {
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+
+    await expect(executeTool(tool, { path: "/workspace/data" })).resolves.toMatchObject({
+      kind: "binary",
+      unsupported: true,
+    });
+  });
+
+  it("validates the media sniff limit when constructing the tool", () => {
+    expect(() =>
+      createReadTool({ store: memoryStore({ content: "text" }), mediaSniffBytes: 0 }),
+    ).toThrow("mediaSniffBytes must be a positive safe integer");
+  });
+
+  it("does not repeat media sniffing for a text continuation", async () => {
+    const content = bytes("first\nsecond\n");
+    const ranges: Array<{ offset: number; length: number | undefined }> = [];
+    const store = memoryStore({ size: content.byteLength });
+    store.readChunks = async function* (_path, offset = 0, length) {
+      ranges.push({ offset, length });
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store });
+    const first = (await executeTool(tool, {
+      path: "/workspace/config",
+      limit: 1,
+    })) as { nextOffset: number; nextByteOffset: number };
+    ranges.length = 0;
+
+    await executeTool(tool, {
+      path: "/workspace/config",
+      offset: first.nextOffset,
+      byteOffset: first.nextByteOffset,
+    });
+
+    expect(ranges).toEqual([{ offset: first.nextByteOffset, length: undefined }]);
+  });
+
+  it("rejects oversized inline media before reading the whole file", async () => {
+    let readAll = false;
+    const store = memoryStore({ size: 10 });
+    store.readAll = async () => {
+      readAll = true;
+      return new Uint8Array(10);
+    };
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+    const output = await executeTool(tool, { path: "/workspace/image.png" });
+
+    await expect(modelOutput(tool, { path: "/workspace/image.png" }, output)).resolves.toEqual({
+      type: "error-text",
+      value:
+        "Read /workspace/image.png (image/png, 10 bytes), but it exceeds the 4-byte inline model output limit.",
+    });
+    expect(readAll).toBe(false);
+  });
+
+  it("bounds the inline read when media grows after the size check", async () => {
+    const content = new Uint8Array(10);
+    const ranges: Array<{ offset: number; length: number | undefined }> = [];
+    const store = memoryStore({ size: 2 });
+    store.readAll = async () => {
+      throw new Error("inline media must not use readAll");
+    };
+    store.readChunks = async function* (_path, offset = 0, length) {
+      ranges.push({ offset, length });
+      yield content.slice(offset, length === undefined ? undefined : offset + length);
+    };
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+    const output = await executeTool(tool, { path: "/workspace/image.png" });
+
+    await expect(modelOutput(tool, { path: "/workspace/image.png" }, output)).resolves.toEqual({
+      type: "error-text",
+      value:
+        "Read /workspace/image.png (image/png, 5 bytes), but it exceeds the 4-byte inline model output limit.",
+    });
+    expect(ranges).toEqual([{ offset: 0, length: 5 }]);
+  });
+
+  it("reports inline media deleted while its bytes are captured", async () => {
+    const store = memoryStore({ size: 2 });
+    store.readChunks = () => ({
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next(): Promise<IteratorResult<Uint8Array>> {
+        throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+      },
+    });
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+
+    await expect(executeTool(tool, { path: "/workspace/image.png" })).resolves.toEqual({
+      error: "Could not read file bytes: /workspace/image.png",
+    });
+  });
+
+  it("recognizes message-only missing media errors", async () => {
+    const store = memoryStore({ size: 2 });
+    store.readChunks = () => ({
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next(): Promise<IteratorResult<Uint8Array>> {
+        throw new Error("ENOENT: no such file or directory");
+      },
+    });
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+
+    await expect(executeTool(tool, { path: "/workspace/image.png" })).resolves.toEqual({
+      error: "Could not read file bytes: /workspace/image.png",
+    });
+  });
+
+  it("does not confuse unrelated no-such errors with missing media", async () => {
+    const failure = new Error("SQLITE_ERROR: no such table: vfs_chunks");
+    const store = memoryStore({ size: 2 });
+    store.readChunks = () => ({
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next(): Promise<IteratorResult<Uint8Array>> {
+        throw failure;
+      },
+    });
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+
+    await expect(executeTool(tool, { path: "/workspace/image.png" })).rejects.toBe(failure);
+  });
+
+  it("does not hide unrelated inline media read failures", async () => {
+    const failure = new Error("storage unavailable");
+    const store = memoryStore({ size: 2 });
+    store.readChunks = () => ({
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      async next(): Promise<IteratorResult<Uint8Array>> {
+        throw failure;
+      },
+    });
+    const tool = createReadTool({ store, maxModelBytes: 4 });
+
+    await expect(executeTool(tool, { path: "/workspace/image.png" })).rejects.toBe(failure);
   });
 });
 

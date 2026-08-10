@@ -1,28 +1,59 @@
-import { type Tool, tool } from "ai";
+import { type JSONValue, type Tool, tool } from "ai";
 import { z } from "zod";
+import { detectMedia } from "./media.js";
 import type { FileStore } from "./types.js";
+
+export type LineTruncation = { bytes: number } | { chars: number };
 
 export interface ReadToolOptions {
   store: FileStore;
   /** Hard line cap. Default 2000. */
   maxLines?: number;
-  /** Hard byte cap. Default 256 KiB. */
+  /** Hard output byte cap. Default 256 KiB. */
   maxBytes?: number;
+  /** Prefix each returned line with its 1-indexed line number. Default false. */
+  includeLineNumbers?: boolean;
+  /** Shorten individual lines before applying the output byte cap. */
+  lineTruncation?: LineTruncation;
+  /** Maximum image or PDF size sent inline to the model. Default 3.5 MiB. */
+  maxModelBytes?: number;
+  /** Prefix bytes inspected when an extension does not identify the file. Default 512. */
+  mediaSniffBytes?: number;
 }
 
 const DEFAULT_MAX_LINES = 2000;
 const DEFAULT_MAX_BYTES = 256 * 1024;
+const DEFAULT_MAX_MODEL_BYTES = 3.5 * 1024 * 1024;
+const DEFAULT_MEDIA_SNIFF_BYTES = 512;
+const TRUNCATION_MARKER = "... (truncated)";
 
-const inputSchema = z.object({
-  path: z.string().describe("Path to the file to read"),
-  offset: z
-    .number()
-    .int()
-    .min(1)
-    .optional()
-    .describe("Line number to start reading from (1-indexed)"),
-  limit: z.number().int().min(1).optional().describe("Maximum number of lines to read"),
-});
+const inputSchema = z
+  .object({
+    path: z.string().describe("Path to the file to read"),
+    offset: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe("Line number to start reading from (1-indexed)"),
+    byteOffset: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe(
+        "Byte continuation returned by a previous read. Pass it with offset to avoid rescanning.",
+      ),
+    limit: z.number().int().min(1).optional().describe("Maximum number of lines to read"),
+  })
+  .refine(
+    ({ offset, byteOffset }) =>
+      byteOffset === undefined || byteOffset === 0 || offset !== undefined,
+    {
+      message: "offset is required when byteOffset is greater than zero",
+      path: ["byteOffset"],
+    },
+  );
 
 interface ReadResult {
   path: string;
@@ -32,116 +63,198 @@ interface ReadResult {
   totalLines: number | null;
   truncated: boolean;
   nextOffset?: number;
+  nextByteOffset?: number;
 }
 
-/**
- * Memory-efficient line reader. Pulls chunks lazily through the store's
- * `readChunks` iterable; stops the moment the line/byte budget is filled.
- * Never materializes the full file unless the file itself fits within the
- * budget.
- *
- * Returns a continuation `nextOffset` whenever output was truncated so the
- * model can call `read` again with `offset=nextOffset` to keep going. Total
- * line count is reported as `null` when truncation cut us off — counting
- * every line in a multi-megabyte file would defeat the streaming approach.
- */
-
-// Workerd has no Buffer. TextEncoder.encode allocates a Uint8Array per call,
-// but it's the only portable byte-length primitive available across Node and
-// workers runtimes.
-const _enc = new TextEncoder();
-function utf8ByteLength(s: string): number {
-  return _enc.encode(s).length;
+interface MediaReadResult {
+  kind: "image" | "file" | "binary";
+  path: string;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  /** Base64 bytes captured during execution for stable prompt history. */
+  data?: string;
+  unsupported?: true;
 }
+
+type ReadToolResult = ReadResult | MediaReadResult | { error: string };
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: false });
+
+function utf8ByteLength(value: string): number {
+  return encoder.encode(value).length;
+}
+
 export function createReadTool(options: ReadToolOptions): Tool<z.infer<typeof inputSchema>> {
   const { store } = options;
   const maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const includeLineNumbers = options.includeLineNumbers ?? false;
+  const lineTruncation = validateLineTruncation(options.lineTruncation);
+  const maxModelBytes = validateBoundedReadLimit(
+    "maxModelBytes",
+    options.maxModelBytes ?? DEFAULT_MAX_MODEL_BYTES,
+  );
+  const mediaSniffBytes = validateBoundedReadLimit(
+    "mediaSniffBytes",
+    options.mediaSniffBytes ?? DEFAULT_MEDIA_SNIFF_BYTES,
+  );
 
   return tool({
-    description: `Read the contents of a file. Output is truncated to ${maxLines} lines or ${Math.round(maxBytes / 1024)}KB, whichever is reached first; use offset/limit to page through large files.`,
+    description: `Read a workspace file. Images and PDFs are passed to capable models. Text output is capped at ${maxLines} lines or ${Math.round(maxBytes / 1024)}KB and includes line and byte continuations when truncated.`,
     inputSchema,
-    execute: async ({ path, offset, limit }): Promise<ReadResult | { error: string }> => {
+    execute: async ({ path, offset, byteOffset, limit }): Promise<ReadToolResult> => {
+      if (byteOffset !== undefined && byteOffset > 0 && offset === undefined) {
+        return { error: "offset is required when byteOffset is greater than zero" };
+      }
+
       const stat = await store.stat(path);
       if (!stat) return { error: `File not found: ${path}` };
 
       const startLine = offset ?? 1;
-      const wantedLines = limit ?? maxLines;
-      const lineCap = Math.min(wantedLines, maxLines);
+      const startByte = byteOffset ?? 0;
+      // Positive byte offsets are continuations emitted only after a text read,
+      // so avoid re-reading the file prefix to classify every subsequent page.
+      const media =
+        startByte > 0
+          ? ({ kind: "text", mediaType: "text/plain" } as const)
+          : await detectMedia(store, path, mediaSniffBytes);
+      if (media.kind !== "text") {
+        const result: MediaReadResult = {
+          kind: media.kind,
+          path,
+          name: basename(path),
+          mediaType: media.mediaType,
+          sizeBytes: stat.size,
+          ...(media.kind === "binary" ? { unsupported: true as const } : {}),
+        };
+        if (media.kind === "binary" || stat.size > maxModelBytes) return result;
 
-      const decoder = new TextDecoder("utf-8");
-      let carry = ""; // bytes from previous chunk that didn't end on a newline
-      let currentLine = 1; // 1-indexed line we're about to emit
+        let bytes: Uint8Array;
+        try {
+          bytes = await readBounded(store, path, maxModelBytes + 1);
+        } catch (error) {
+          if (isMissingFileError(error)) {
+            return { error: `Could not read file bytes: ${path}` };
+          }
+          throw error;
+        }
+        if (bytes.byteLength === 0) return { error: `Cannot attach empty file: ${path}` };
+        result.sizeBytes = bytes.byteLength;
+        if (bytes.byteLength <= maxModelBytes) result.data = uint8ArrayToBase64(bytes);
+        return result;
+      }
+
+      const lineCap = Math.min(limit ?? maxLines, maxLines);
+      let currentLine = byteOffset === undefined || byteOffset === 0 ? 1 : startLine;
       const collected: string[] = [];
       let collectedBytes = 0;
       let firstEmittedLine: number | null = null;
       let truncatedByBudget = false;
       let firstLineOverflow = false;
+      let nextByteOffset: number | undefined;
 
-      const processLine = (line: string): boolean => {
-        // Returns true to keep going, false to stop the outer pump.
+      const processLine = (
+        lineBytes: Uint8Array,
+        actualBytes: number,
+        lineStart: number,
+      ): boolean => {
         if (currentLine < startLine) {
-          currentLine++;
+          currentLine += 1;
           return true;
         }
-        // We're at or past `startLine` — try to emit.
-        const lineBytes = utf8ByteLength(line);
-        if (collected.length === 0 && lineBytes > maxBytes) {
+        if (collected.length >= lineCap) {
+          truncatedByBudget = true;
+          nextByteOffset = lineStart;
+          return false;
+        }
+
+        const line = renderLine(
+          truncateLine(lineBytes, actualBytes, lineTruncation),
+          currentLine,
+          includeLineNumbers,
+        );
+        const outputBytes = utf8ByteLength(line) + (collected.length > 0 ? 1 : 0);
+        if (collected.length === 0 && outputBytes > maxBytes) {
           firstLineOverflow = true;
           return false;
         }
-        // Stop before emitting if this line would push us over either cap.
-        if (collected.length >= lineCap) {
+        if (collectedBytes + outputBytes > maxBytes) {
           truncatedByBudget = true;
+          nextByteOffset = lineStart;
           return false;
         }
-        if (collectedBytes + lineBytes + (collected.length > 0 ? 1 : 0) > maxBytes) {
-          truncatedByBudget = true;
-          return false;
-        }
+
         if (firstEmittedLine === null) firstEmittedLine = currentLine;
         collected.push(line);
-        collectedBytes += lineBytes + (collected.length > 1 ? 1 : 0);
-        currentLine++;
+        collectedBytes += outputBytes;
+        currentLine += 1;
         return true;
       };
 
+      const keepBytes = bytesToRetain(lineTruncation, maxBytes);
+      let keptParts: Uint8Array[] = [];
+      let keptLength = 0;
+      let actualLength = 0;
+      let absoluteOffset = startByte;
+      let lineStart = startByte;
       let keepGoing = true;
-      for await (const chunk of store.readChunks(path)) {
-        if (!keepGoing) break;
-        carry += decoder.decode(chunk, { stream: true });
-        // Process every complete line in `carry`. Keep the final partial line
-        // for the next iteration.
-        let nl = carry.indexOf("\n");
-        while (nl !== -1) {
-          const line = carry.slice(0, nl);
-          carry = carry.slice(nl + 1);
-          if (!processLine(line)) {
+
+      const append = (part: Uint8Array): void => {
+        actualLength += part.byteLength;
+        const available = keepBytes - keptLength;
+        if (available <= 0) return;
+        const kept = part.byteLength <= available ? part : part.subarray(0, available);
+        if (kept.byteLength > 0) {
+          keptParts.push(kept.slice());
+          keptLength += kept.byteLength;
+        }
+      };
+      const finishLine = (): boolean => {
+        const bytes = joinBytes(keptParts, keptLength);
+        const result = processLine(bytes, actualLength, lineStart);
+        keptParts = [];
+        keptLength = 0;
+        actualLength = 0;
+        return result;
+      };
+
+      for await (const chunk of store.readChunks(path, startByte)) {
+        let cursor = 0;
+        while (cursor < chunk.byteLength) {
+          const newline = chunk.indexOf(0x0a, cursor);
+          if (newline === -1) {
+            append(chunk.subarray(cursor));
+            break;
+          }
+          append(chunk.subarray(cursor, newline));
+          const afterNewline = absoluteOffset + newline + 1;
+          if (!finishLine()) {
             keepGoing = false;
             break;
           }
-          nl = carry.indexOf("\n");
+          lineStart = afterNewline;
+          cursor = newline + 1;
+          if (collected.length >= lineCap && afterNewline < stat.size) {
+            truncatedByBudget = true;
+            nextByteOffset = afterNewline;
+            keepGoing = false;
+            break;
+          }
         }
+        absoluteOffset += chunk.byteLength;
+        if (!keepGoing) break;
       }
-      // Flush the decoder and process any trailing line.
-      if (keepGoing) {
-        carry += decoder.decode();
-        if (carry.length > 0) {
-          processLine(carry);
-        } else if (currentLine === 1 && stat.size === 0) {
-          // empty file
-        }
-      }
+      if (keepGoing && actualLength > 0) finishLine();
 
       if (firstLineOverflow) {
         return {
-          error: `Line ${currentLine} exceeds the ${maxBytes}-byte read cap. Increase the cap or read a narrower range with offset/limit.`,
+          error: `Line ${currentLine} exceeds the ${maxBytes}-byte read cap. The host must increase maxBytes, reduce lineTruncation, or provide a byte-oriented tool.`,
         };
       }
 
       if (firstEmittedLine === null) {
-        // Either an empty file (totalLines = 0 or 1) or offset past EOF.
-        // currentLine reflects how many lines we've seen so far.
         const linesSeen = currentLine - 1;
         if (stat.size === 0) {
           return {
@@ -153,6 +266,9 @@ export function createReadTool(options: ReadToolOptions): Tool<z.infer<typeof in
             truncated: false,
           };
         }
+        if (startByte > 0) {
+          return { error: `Byte continuation ${startByte} is beyond end of file` };
+        }
         if (offset !== undefined && startLine > Math.max(1, linesSeen)) {
           return { error: `Offset ${offset} is beyond end of file (${linesSeen} line(s))` };
         }
@@ -161,19 +277,210 @@ export function createReadTool(options: ReadToolOptions): Tool<z.infer<typeof in
       const startLineActual = firstEmittedLine ?? startLine;
       const endLine = startLineActual + collected.length - 1;
       const truncated = truncatedByBudget;
-      const totalLines = truncated ? null : currentLine - 1;
-      const nextOffset = truncated ? endLine + 1 : undefined;
-
       const result: ReadResult = {
         path,
         content: collected.join("\n"),
         startLine: startLineActual,
         endLine,
-        totalLines,
+        totalLines: truncated ? null : currentLine - 1,
         truncated,
       };
-      if (nextOffset !== undefined) result.nextOffset = nextOffset;
+      if (truncated) {
+        result.nextOffset = endLine + 1;
+        result.nextByteOffset = nextByteOffset;
+      }
       return result;
     },
+    toModelOutput: async ({ input, output }: { input: unknown; output: unknown }) => {
+      if (!isRecord(output)) return { type: "text", value: String(output) };
+      if (typeof output.error === "string") {
+        return { type: "error-text", value: output.error };
+      }
+      if (typeof output.content === "string") {
+        const positioned =
+          isReadInput(input) && (input.offset !== undefined || input.byteOffset !== undefined);
+        return output.truncated === true || output.content.length === 0 || positioned
+          ? { type: "json", value: toJSONValue(output) }
+          : { type: "text", value: output.content };
+      }
+      if (output.kind === "binary") return { type: "json", value: toJSONValue(output) };
+      if (!isMediaReadResult(output)) return { type: "json", value: toJSONValue(output) };
+      if (output.sizeBytes > maxModelBytes) {
+        return inlineMediaLimitError(output, output.sizeBytes, maxModelBytes);
+      }
+      if (output.data === undefined) {
+        return { type: "error-text", value: `Could not read captured file bytes: ${output.path}` };
+      }
+      if (output.data.length === 0) {
+        return { type: "error-text", value: `Cannot attach empty file: ${output.path}` };
+      }
+      return {
+        type: "content",
+        value: [
+          {
+            type: "text",
+            text: `Read ${output.path} (${output.mediaType}, ${output.sizeBytes} bytes).`,
+          },
+          {
+            type: "file",
+            data: { type: "data", data: output.data },
+            mediaType: output.mediaType,
+            filename: output.name,
+          },
+        ],
+      };
+    },
   });
+}
+
+function validateBoundedReadLimit(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value === Number.MAX_SAFE_INTEGER) {
+    throw new TypeError(`${name} must be a positive safe integer below Number.MAX_SAFE_INTEGER`);
+  }
+  return value;
+}
+
+function isMissingFileError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; message?: unknown };
+  if (candidate.code === "ENOENT") return true;
+  return (
+    typeof candidate.message === "string" &&
+    (/\bENOENT\b/i.test(candidate.message) || /no such (?:file|path)\b/i.test(candidate.message))
+  );
+}
+
+async function readBounded(store: FileStore, path: string, limit: number): Promise<Uint8Array> {
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of store.readChunks(path, 0, limit)) {
+    const remaining = limit - total;
+    if (remaining <= 0) break;
+    const part = chunk.byteLength <= remaining ? chunk : chunk.subarray(0, remaining);
+    if (part.byteLength > 0) {
+      parts.push(part);
+      total += part.byteLength;
+    }
+    if (total >= limit) break;
+  }
+  return joinBytes(parts, total);
+}
+
+function validateLineTruncation(value: LineTruncation | undefined): LineTruncation | undefined {
+  if (value === undefined) return undefined;
+  const amount = "bytes" in value ? value.bytes : value.chars;
+  if (!Number.isSafeInteger(amount) || amount < 1) {
+    throw new TypeError("lineTruncation must be a positive safe integer");
+  }
+  return value;
+}
+
+function bytesToRetain(truncation: LineTruncation | undefined, maxBytes: number): number {
+  if (truncation === undefined) return maxBytes + 1;
+  const requested = "bytes" in truncation ? truncation.bytes : truncation.chars * 4;
+  return Math.min(requested, maxBytes + 1);
+}
+
+function truncateLine(
+  bytes: Uint8Array,
+  actualBytes: number,
+  truncation: LineTruncation | undefined,
+): string {
+  if (truncation === undefined) return decoder.decode(bytes);
+  if ("bytes" in truncation) {
+    if (actualBytes <= truncation.bytes) return decoder.decode(bytes);
+    return `${decodeUtf8Prefix(bytes.subarray(0, truncation.bytes))}${TRUNCATION_MARKER}`;
+  }
+  const text = decoder.decode(bytes);
+  const chars = Array.from(text);
+  if (chars.length <= truncation.chars && actualBytes === bytes.byteLength) return text;
+  return `${chars.slice(0, truncation.chars).join("")}${TRUNCATION_MARKER}`;
+}
+
+function decodeUtf8Prefix(bytes: Uint8Array): string {
+  const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+  for (let end = bytes.byteLength; end >= Math.max(0, bytes.byteLength - 3); end -= 1) {
+    try {
+      return fatalDecoder.decode(bytes.subarray(0, end));
+    } catch {
+      // The byte limit split a multibyte character; remove one more byte.
+    }
+  }
+  return decoder.decode(bytes);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isMediaReadResult(value: unknown): value is MediaReadResult {
+  return (
+    isRecord(value) &&
+    (value.kind === "image" || value.kind === "file") &&
+    typeof value.path === "string" &&
+    typeof value.name === "string" &&
+    typeof value.mediaType === "string" &&
+    typeof value.sizeBytes === "number" &&
+    (value.data === undefined || typeof value.data === "string")
+  );
+}
+
+function inlineMediaLimitError(
+  output: MediaReadResult,
+  sizeBytes: number,
+  maxModelBytes: number,
+): { type: "error-text"; value: string } {
+  return {
+    type: "error-text",
+    value: `Read ${output.path} (${output.mediaType}, ${sizeBytes} bytes), but it exceeds the ${maxModelBytes}-byte inline model output limit.`,
+  };
+}
+
+function toJSONValue(value: unknown): JSONValue {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? null : (JSON.parse(json) as JSONValue);
+  } catch {
+    return String(value);
+  }
+}
+
+function isReadInput(
+  value: unknown,
+): value is { path: string; offset?: number; byteOffset?: number } {
+  return (
+    isRecord(value) &&
+    typeof value.path === "string" &&
+    (value.offset === undefined || typeof value.offset === "number") &&
+    (value.byteOffset === undefined || typeof value.byteOffset === "number")
+  );
+}
+
+function basename(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function renderLine(line: string, lineNumber: number, includeLineNumbers: boolean): string {
+  return includeLineNumbers ? `${lineNumber}\t${line}` : line;
+}
+
+function joinBytes(parts: Uint8Array[], length: number): Uint8Array {
+  if (parts.length === 0) return new Uint8Array();
+  if (parts.length === 1) return parts[0];
+  const result = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    result.set(part, offset);
+    offset += part.byteLength;
+  }
+  return result;
 }
