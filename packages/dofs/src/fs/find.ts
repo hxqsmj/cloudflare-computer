@@ -8,13 +8,67 @@ export interface WorkspaceFoundEntry {
   type: "file" | "dir";
 }
 
+export interface FindOptions {
+  /** Maximum matching entries to return. */
+  limit?: number;
+  /** Matching entries to skip in traversal order. */
+  offset?: number;
+}
+
 interface ChildRow {
   name: string;
   child_inode: number;
   type: "file" | "dir";
 }
 
-export function find(db: Database, directory: string, pattern?: string): WorkspaceFoundEntry[] {
+interface WalkStart {
+  inode: number;
+  path: string;
+  prefix: string;
+  regex: RegExp | undefined;
+}
+
+const CHILD_PAGE_SIZE = 128;
+
+export function find(
+  db: Database,
+  directory: string,
+  pattern?: string,
+  options: FindOptions = {},
+): WorkspaceFoundEntry[] {
+  const start = prepareWalk(db, directory, pattern);
+  const limit = options.limit ?? Number.MAX_SAFE_INTEGER;
+  if (!Number.isSafeInteger(limit) || limit < 0) {
+    throw new TypeError("find limit must be a non-negative safe integer");
+  }
+  const offset = options.offset ?? 0;
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new TypeError("find offset must be a non-negative safe integer");
+  }
+  if (limit === 0) return [];
+
+  const out: WorkspaceFoundEntry[] = [];
+  let seen = 0;
+  for (const entry of walk(db, start.inode, start.path, start.prefix, start.regex)) {
+    if (seen >= offset) {
+      out.push(entry);
+      if (out.length >= limit) break;
+    }
+    seen += 1;
+  }
+  return out;
+}
+
+export function* iterateFoundEntries(
+  db: Database,
+  directory: string,
+  pattern?: string,
+): IterableIterator<WorkspaceFoundEntry> {
+  const start = prepareWalk(db, directory, pattern);
+  yield* walk(db, start.inode, start.path, start.prefix, start.regex);
+}
+
+function prepareWalk(db: Database, directory: string, pattern: string | undefined): WalkStart {
   const { path: canonical } = canonicalizePath(directory);
   const node = resolveInode(db, canonical);
   if (node === null) {
@@ -24,42 +78,58 @@ export function find(db: Database, directory: string, pattern?: string): Workspa
     throw createWorkspaceError("ENOTDIR", `not a directory: ${canonical}`, canonical);
   }
 
-  const out: WorkspaceFoundEntry[] = [];
   // An empty pattern is equivalent to no pattern: walk and return
   // everything rather than compiling it into `^$`, which would match
   // only empty relative paths and yield no results.
   const regex = pattern ? compileGlob(pattern) : undefined;
-
-  walk(db, node.inode, canonical, out);
-
-  if (regex === undefined) {
-    return out;
-  }
-  // Glob matches against the path relative to the start directory.
-  const prefix = canonical === "/" ? "/" : `${canonical}/`;
-  return out.filter((entry) => {
-    if (!entry.path.startsWith(prefix)) return false;
-    const rel = entry.path.slice(prefix.length);
-    return regex.test(rel);
-  });
+  return {
+    inode: node.inode,
+    path: canonical,
+    prefix: canonical === "/" ? "/" : `${canonical}/`,
+    regex,
+  };
 }
 
-function walk(db: Database, parentInode: number, parentPath: string, out: WorkspaceFoundEntry[]) {
-  const children = db.all<ChildRow>(
+function* walk(
+  db: Database,
+  parentInode: number,
+  parentPath: string,
+  prefix: string,
+  regex: RegExp | undefined,
+): IterableIterator<WorkspaceFoundEntry> {
+  let afterName = "";
+  while (true) {
+    const children = readChildren(db, parentInode, afterName);
+    if (children.length === 0) return;
+
+    for (const child of children) {
+      const childPath = parentPath === "/" ? `/${child.name}` : `${parentPath}/${child.name}`;
+      const relativePath = childPath.slice(prefix.length);
+      if (regex === undefined || regex.test(relativePath)) {
+        yield { path: childPath, type: child.type };
+      }
+      if (child.type === "dir") {
+        yield* walk(db, child.child_inode, childPath, prefix, regex);
+      }
+    }
+
+    if (children.length < CHILD_PAGE_SIZE) return;
+    afterName = children[children.length - 1].name;
+  }
+}
+
+function readChildren(db: Database, parentInode: number, afterName: string): ChildRow[] {
+  return db.all<ChildRow>(
     `SELECT d.name AS name, d.child_inode AS child_inode, n.type AS type
        FROM vfs_dirents d
        JOIN vfs_nodes n ON n.inode = d.child_inode
-      WHERE d.parent_inode = ?
-      ORDER BY d.name`,
+      WHERE d.parent_inode = ? AND d.name > ?
+      ORDER BY d.name
+      LIMIT ?`,
     parentInode,
+    afterName,
+    CHILD_PAGE_SIZE,
   );
-  for (const child of children) {
-    const childPath = parentPath === "/" ? `/${child.name}` : `${parentPath}/${child.name}`;
-    out.push({ path: childPath, type: child.type });
-    if (child.type === "dir") {
-      walk(db, child.child_inode, childPath, out);
-    }
-  }
 }
 
 // Compile a simple glob into a regex. Supported:

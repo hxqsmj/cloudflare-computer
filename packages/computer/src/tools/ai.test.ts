@@ -4,7 +4,10 @@ import type { WorkspaceRuntimeExecHandle, WorkspaceRuntimeResult } from "../runt
 import { Workspace } from "../workspace.js";
 import {
   createAITools,
+  createDeleteTool,
   createEditTool,
+  createFindTool,
+  createGrepTool,
   createReadTool,
   createWriteTool,
   type FileStore,
@@ -179,16 +182,13 @@ function memoryStore(options: {
 }
 
 describe("WorkspaceFileStore", () => {
-  it("opens one ranged stream instead of issuing repeated range calls", async () => {
+  it("opens one ranged stream for a bounded read", async () => {
     const calls: Array<{ byteOffset?: number; byteLength?: number }> = [];
     const content = bytes("abcdefghij");
     const workspace = {
       fs: {
         async stat() {
           throw new Error("stat must not be called by readChunks");
-        },
-        async readRange() {
-          throw new Error("readRange must not be called by readChunks");
         },
         async readFile(
           _path: string,
@@ -274,9 +274,6 @@ describe("WorkspaceFileStore", () => {
         async stat() {
           throw new Error("stat must not be called by readChunks");
         },
-        async readRange() {
-          throw new Error("readRange must not be called by readChunks");
-        },
         async readFile(): Promise<ReadableStream<Uint8Array>> {
           return new ReadableStream({
             start(controller) {
@@ -301,10 +298,24 @@ describe("WorkspaceFileStore", () => {
 });
 
 describe("createAITools filesystem tools", () => {
-  it("creates fixed read, write, edit, and ls tools by default", () => {
+  it("creates the complete filesystem tool set by default", () => {
     const tools = createAITools({ workspace: makeWorkspace() });
 
-    expect(Object.keys(tools).sort()).toEqual(["edit", "ls", "read", "write"]);
+    expect(Object.keys(tools).sort()).toEqual([
+      "delete",
+      "edit",
+      "find",
+      "grep",
+      "ls",
+      "read",
+      "write",
+    ]);
+  });
+
+  it("states the default ls page size in the tool description", () => {
+    const tools = createAITools({ workspace: makeWorkspace() });
+
+    expect(toolDescription(tools.ls)).toContain("defaults to 200 entries");
   });
 
   it("returns only read-only tools when readonly is true", () => {
@@ -317,7 +328,7 @@ describe("createAITools filesystem tools", () => {
       },
     });
 
-    expect(Object.keys(tools).sort()).toEqual(["ls", "read"]);
+    expect(Object.keys(tools).sort()).toEqual(["find", "grep", "ls", "read"]);
   });
 
   it("reads, lists, writes, and edits workspace files", async () => {
@@ -389,6 +400,392 @@ describe("createAITools filesystem tools", () => {
       count: 1,
       entries: [{ name: "c", size: 1 }],
     });
+  });
+
+  it("serializes write behind an edit on the same store and path", async () => {
+    let releaseRead: (() => void) | undefined;
+    let markReadStarted: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const writes: string[] = [];
+    const store: FileStore = {
+      async stat() {
+        return { size: 3, mtime: 1 };
+      },
+      async readAll() {
+        markReadStarted?.();
+        await readGate;
+        return bytes("old");
+      },
+      async *readChunks() {
+        yield bytes("old");
+      },
+      async write(_path, content) {
+        writes.push(decode(content));
+      },
+    };
+    const edit = executeTool(createEditTool({ store }), {
+      path: "/workspace/file.txt",
+      edits: [{ oldText: "old", newText: "edited" }],
+    });
+    await readStarted;
+
+    const write = executeTool(createWriteTool({ store }), {
+      path: "/workspace/file.txt",
+      content: "written",
+    });
+    await Promise.resolve();
+    const writesBeforeEditFinished = [...writes];
+
+    releaseRead?.();
+    await Promise.all([edit, write]);
+    expect(writesBeforeEditFinished).toEqual([]);
+    expect(writes).toEqual(["edited", "written"]);
+  });
+
+  it("shares mutation locks across tool sets for the same workspace", async () => {
+    const workspace = makeWorkspace();
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    await workspace.fs.writeFile("/workspace/file.txt", "old");
+    let releaseRead: (() => void) | undefined;
+    let markReadStarted: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const originalReadFile = workspace.fs.readFile.bind(workspace.fs);
+    const originalWriteFile = workspace.fs.writeFile.bind(workspace.fs);
+    const writes: string[] = [];
+    workspace.fs.readFile = async (...args: Parameters<typeof workspace.fs.readFile>) => {
+      markReadStarted?.();
+      await readGate;
+      return originalReadFile(...args);
+    };
+    workspace.fs.writeFile = async (...args: Parameters<typeof workspace.fs.writeFile>) => {
+      const content = args[1];
+      if (content instanceof Uint8Array) writes.push(decode(content));
+      return originalWriteFile(...args);
+    };
+
+    const firstTools = createAITools({ workspace });
+    const secondTools = createAITools({ workspace });
+    const edit = executeTool(firstTools.edit, {
+      path: "/workspace/file.txt",
+      edits: [{ oldText: "old", newText: "edited" }],
+    });
+    await readStarted;
+    const write = executeTool(secondTools.write, {
+      path: "/workspace/file.txt",
+      content: "written",
+    });
+    await Promise.resolve();
+    const writesBeforeEditFinished = [...writes];
+
+    releaseRead?.();
+    await Promise.all([edit, write]);
+    expect(writesBeforeEditFinished).toEqual([]);
+    expect(writes).toEqual(["edited", "written"]);
+  });
+
+  it("does not share edit locks between stores", async () => {
+    let releaseRead: (() => void) | undefined;
+    let markFirstStarted: (() => void) | undefined;
+    let markSecondStarted: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    const secondStarted = new Promise<void>((resolve) => {
+      markSecondStarted = resolve;
+    });
+    const first = memoryStore({ content: "old" });
+    first.readAll = async () => {
+      markFirstStarted?.();
+      await readGate;
+      return bytes("old");
+    };
+    const second = memoryStore({ content: "old" });
+    second.readAll = async () => {
+      markSecondStarted?.();
+      return bytes("old");
+    };
+
+    const firstEdit = executeTool(createEditTool({ store: first }), {
+      path: "/workspace/file.txt",
+      edits: [{ oldText: "old", newText: "first" }],
+    });
+    await firstStarted;
+    const secondEdit = executeTool(createEditTool({ store: second }), {
+      path: "/workspace/file.txt",
+      edits: [{ oldText: "old", newText: "second" }],
+    });
+
+    const secondAcquired = await Promise.race([
+      secondStarted.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 0)),
+    ]);
+
+    releaseRead?.();
+    await Promise.all([firstEdit, secondEdit]);
+    expect(secondAcquired).toBe(true);
+  });
+
+  it("passes find pagination to the workspace filesystem", async () => {
+    let received: { limit?: number; offset?: number } | undefined;
+    const tool = createFindTool({
+      workspace: {
+        fs: {
+          async find(_path, _pattern, options) {
+            received = options;
+            return [{ path: "/workspace/a.ts", type: "file" }];
+          },
+        },
+      },
+    });
+
+    await executeTool(tool, {
+      path: "/workspace",
+      pattern: "**/*.ts",
+      limit: 2,
+      offset: 7,
+    });
+    expect(received).toEqual({ limit: 3, offset: 7 });
+  });
+
+  it("passes grep include and pagination to one filesystem search", async () => {
+    let received: Record<string, unknown> | undefined;
+    const tool = createGrepTool({
+      workspace: {
+        fs: {
+          async find() {
+            throw new Error("find must not be called by the grep tool");
+          },
+          async grep(_query, _path, options) {
+            received = options;
+            return [];
+          },
+        },
+      },
+    });
+
+    await executeTool(tool, {
+      path: "/workspace",
+      query: "TODO.+",
+      include: "**/*.ts",
+      regex: true,
+      ignoreCase: true,
+      context: 2,
+      limit: 2,
+      offset: 7,
+    });
+    expect(received).toEqual({
+      include: "**/*.ts",
+      regex: true,
+      ignoreCase: true,
+      context: 2,
+      limit: 3,
+      offset: 7,
+    });
+  });
+
+  it("defaults grep to literal case-sensitive matching", async () => {
+    const workspace = makeWorkspace();
+    const tool = createGrepTool({ workspace });
+    await workspace.fs.mkdir("/workspace");
+    await workspace.fs.writeFile("/workspace/search.txt", "TODO\ntodo\nT.DO\n");
+
+    await expect(
+      executeTool(tool, { path: "/workspace/search.txt", query: "T.DO" }),
+    ).resolves.toMatchObject({
+      count: 1,
+      matches: [{ path: "/workspace/search.txt", line: 3, text: "T.DO" }],
+    });
+  });
+
+  it("accepts grep continuation offsets produced after large result sets", () => {
+    const tool = createGrepTool({
+      workspace: {
+        fs: {
+          async find() {
+            return [];
+          },
+          async grep() {
+            return [];
+          },
+        },
+      },
+    });
+    const schema = tool.inputSchema as {
+      safeParse(input: unknown): { success: boolean };
+    };
+
+    expect(schema.safeParse({ path: "/workspace", query: "needle", offset: 10_200 }).success).toBe(
+      true,
+    );
+  });
+
+  it("finds, greps, and deletes files through a real Workspace", async () => {
+    const workspace = makeWorkspace();
+    const tools = createAITools({ workspace });
+    await workspace.fs.mkdir("/workspace/src", { recursive: true });
+    await workspace.fs.writeFile("/workspace/src/a.ts", "const value = 'TODO';\n");
+    await workspace.fs.writeFile("/workspace/src/b.md", "todo in docs\n");
+
+    await expect(
+      executeTool(tools.find, { path: "/workspace", pattern: "**/*.ts", limit: 20 }),
+    ).resolves.toEqual({
+      path: "/workspace",
+      pattern: "**/*.ts",
+      count: 1,
+      entries: [{ path: "/workspace/src/a.ts", type: "file" }],
+    });
+    await expect(
+      executeTool(tools.grep, {
+        path: "/workspace",
+        query: "todo",
+        include: "**/*.ts",
+        ignoreCase: true,
+        limit: 20,
+      }),
+    ).resolves.toMatchObject({
+      count: 1,
+      matches: [{ path: "/workspace/src/a.ts", line: 1, text: "const value = 'TODO';" }],
+    });
+    await expect(executeTool(tools.delete, { path: "/workspace/src/a.ts" })).resolves.toEqual({
+      deleted: "/workspace/src/a.ts",
+    });
+    await expect(workspace.fs.stat("/workspace/src/a.ts")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("serializes delete behind an edit on the same store and path", async () => {
+    let releaseRead: (() => void) | undefined;
+    let markReadStarted: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const events: string[] = [];
+    const store = memoryStore({
+      content: "old",
+      onWrite() {
+        events.push("edit");
+      },
+    });
+    store.readAll = async () => {
+      markReadStarted?.();
+      await readGate;
+      return bytes("old");
+    };
+    const deleteStore = Object.assign(store, {
+      async remove() {
+        events.push("delete");
+      },
+    });
+    const edit = executeTool(createEditTool({ store }), {
+      path: "/workspace/file.txt",
+      edits: [{ oldText: "old", newText: "edited" }],
+    });
+    await readStarted;
+    const deletion = executeTool(createDeleteTool({ store: deleteStore }), {
+      path: "/workspace/file.txt",
+    });
+    await Promise.resolve();
+    const eventsBeforeEditFinished = [...events];
+
+    releaseRead?.();
+    await Promise.all([edit, deletion]);
+    expect(eventsBeforeEditFinished).toEqual([]);
+    expect(events).toEqual(["edit", "delete"]);
+  });
+
+  it("serializes recursive delete behind a mutation in its subtree", async () => {
+    let releaseRead: (() => void) | undefined;
+    let markReadStarted: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const events: string[] = [];
+    const store = memoryStore({
+      content: "old",
+      onWrite() {
+        events.push("edit");
+      },
+    });
+    store.readAll = async () => {
+      markReadStarted?.();
+      await readGate;
+      return bytes("old");
+    };
+    const deleteStore = Object.assign(store, {
+      async remove() {
+        events.push("delete");
+      },
+    });
+    const edit = executeTool(createEditTool({ store }), {
+      path: "/workspace/tree/file.txt",
+      edits: [{ oldText: "old", newText: "edited" }],
+    });
+    await readStarted;
+    const deletion = executeTool(createDeleteTool({ store: deleteStore }), {
+      path: "/workspace/tree",
+      recursive: true,
+    });
+    await Promise.resolve();
+    const eventsBeforeEditFinished = [...events];
+
+    releaseRead?.();
+    await Promise.all([edit, deletion]);
+    expect(eventsBeforeEditFinished).toEqual([]);
+    expect(events).toEqual(["edit", "delete"]);
+  });
+
+  it("allows unrelated mutations while a recursive delete is pending", async () => {
+    let releaseRemove: (() => void) | undefined;
+    let markRemoveStarted: (() => void) | undefined;
+    const removeGate = new Promise<void>((resolve) => {
+      releaseRemove = resolve;
+    });
+    const removeStarted = new Promise<void>((resolve) => {
+      markRemoveStarted = resolve;
+    });
+    const events: string[] = [];
+    const store = Object.assign(memoryStore({ content: "old" }), {
+      async remove() {
+        markRemoveStarted?.();
+        await removeGate;
+        events.push("delete");
+      },
+    });
+    const deletion = executeTool(createDeleteTool({ store }), {
+      path: "/workspace/tree",
+      recursive: true,
+    });
+    await removeStarted;
+    const write = executeTool(createWriteTool({ store }), {
+      path: "/workspace/other.txt",
+      content: "new",
+    }).then(() => events.push("write"));
+    await write;
+
+    expect(events).toEqual(["write"]);
+    releaseRemove?.();
+    await deletion;
+    expect(events).toEqual(["write", "delete"]);
   });
 
   it("preserves file mode when write overwrites an existing file", async () => {
